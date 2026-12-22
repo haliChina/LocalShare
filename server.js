@@ -446,17 +446,22 @@ function handleUpload(req, res, next) {
   let aborted = false;
 
   // Audit P2: track in-flight writes so an aborted request (client cancel,
-  // network drop) does not leave partial files behind. Entries are removed
-  // once a write completes successfully; anything left when the request
-  // closes prematurely is unlinked.
+  // network drop, malformed multipart body) does not leave partial files
+  // behind. Entries are removed once a write completes successfully;
+  // anything still pending at teardown time is destroyed and unlinked.
   const pendingWrites = new Set();
-  req.on('close', function () {
-    if (aborted || req.uploadResult) return; // normal completion — keep files
+  function cleanupPendingWrites() {
     pendingWrites.forEach(function (w) {
       try { w.ws.destroy(); } catch (e) { /* ignore */ }
       fsp.unlink(w.absTarget).catch(function () { /* already gone */ });
     });
     pendingWrites.clear();
+  }
+  req.on('close', function () {
+    // Normal completion (uploadResult set) keeps files; any earlier exit —
+    // including the aborted state set by busboy parser errors — cleans up.
+    if (req.uploadResult) return;
+    cleanupPendingWrites();
   });
 
   function abort(status, msg) {
@@ -464,6 +469,7 @@ function handleUpload(req, res, next) {
     aborted = true;
     try { req.unpipe(busboy); } catch (e) { /* ignore */ }
     try { busboy.destroy(); } catch (e) { /* ignore */ }
+    cleanupPendingWrites();
     res.status(status).send(msg);
   }
 
@@ -859,16 +865,26 @@ app.post('/rename', requireBasicAuth, sameOriginGuard, wrap(async function (req,
   } catch (err) {
     return res.status(404).json({ ok: false, error: 'Not found.' });
   }
+  // Audit review: on Windows, path lookup is case-insensitive, so a
+  // case-only rename ("Foo.txt" -> "foo.txt") would find the source itself
+  // in the no-overwrite check and get a spurious 409. Detect a case-only
+  // self-rename on case-insensitive platforms and let it through.
+  const isSelfRename = process.platform === 'win32' &&
+    from.toLowerCase() === to.toLowerCase();
   try {
     await serializedRename(async function () {
       // Audit P1: POSIX rename() silently replaces an existing destination.
       // Refuse overwrites so a rename can never clobber another entry.
-      try {
-        await fsp.access(to);
-        throw Object.assign(new Error('Target name already exists.'), { statusCode: 409 });
-      } catch (err) {
-        if (err && err.statusCode === 409) throw err;
-        /* destination absent — safe to rename */
+      // Re-checked inside the critical section so concurrent renames stay
+      // atomic; skipped for case-only self-renames on Windows (see above).
+      if (!isSelfRename) {
+        try {
+          await fsp.access(to);
+          throw Object.assign(new Error('Target name already exists.'), { statusCode: 409 });
+        } catch (err) {
+          if (err && err.statusCode === 409) throw err;
+          /* destination absent — safe to rename */
+        }
       }
       await fsp.rename(from, to);
     });
@@ -1187,6 +1203,26 @@ const server = app.listen(PORT, HOST, function () {
   }
   console.log('  按 Ctrl+C 停止服务');
   console.log(banner);
+});
+
+// Audit issue #5: without an 'error' listener a failed listen() crashes with
+// a raw stack (EACCES on privileged ports under Windows, EADDRINUSE on
+// occupied ports). Translate the common cases into actionable messages.
+const EXE_HINT = IS_PKG ? 'fileshare.exe' : 'node server.js';
+server.on('error', function (err) {
+  console.error('');
+  if (err && err.code === 'EACCES') {
+    console.error('[启动失败] 端口 ' + PORT + ' 无权限绑定 (EACCES)。');
+    console.error('  1024 以下的端口（如 80、443）需要管理员权限：');
+    console.error('    · Windows: 以管理员身份打开命令提示符后再运行，或');
+    console.error('    · 改用高位端口，例如: ' + EXE_HINT + ' --port 3000');
+  } else if (err && err.code === 'EADDRINUSE') {
+    console.error('[启动失败] 端口 ' + PORT + ' 已被其他程序占用 (EADDRINUSE)。');
+    console.error('  请换一个端口，例如: ' + EXE_HINT + ' --port 3000');
+  } else {
+    console.error('[启动失败] 监听 ' + HOST + ':' + PORT + ' 失败: ' + ((err && err.message) || err));
+  }
+  process.exit(1);
 });
 
 function shutdown(signal) {

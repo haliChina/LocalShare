@@ -226,7 +226,7 @@
     renderChunks([]);
     setStage('① HEAD 探测元数据…', 'run');
 
-    // 1) 元数据 + 服务端哈希 并行获取
+    // 1) 元数据先行；哈希按需获取（超限文件跳过，避免服务端全量读大文件）
     var headP = fetch('/raw/' + encodeURI(rel), { method: 'HEAD', credentials: 'same-origin', signal: sess.abort.signal })
       .then(function (r) {
         if (!r.ok) throw new Error('HEAD 失败: HTTP ' + r.status);
@@ -234,23 +234,18 @@
         if (!sess.size && len) sess.size = len;
         var ar = r.headers.get('accept-ranges');
         if (!ar || ar.indexOf('bytes') === -1) throw new Error('服务端不支持 Range，请使用普通下载');
+        return sess.size;
       });
-    var hashP = fetch('/sha256/' + encodeURI(rel), { credentials: 'same-origin', signal: sess.abort.signal })
-      .then(function (r) { if (!r.ok) throw new Error('哈希接口失败'); return r.json(); })
-      .then(function (j) {
-        sess.size = j.size || sess.size;
-        return j.sha256;
-      })
-      .catch(function () { return null; }); // 哈希拿不到时仍可下载，只是跳过核验
 
-    Promise.all([headP, hashP]).then(function (rs) {
+    headP.then(function (headSize) {
       if (sess.aborted || S !== sess) return;
-      sess.expectedHash = rs[1];
       var size = sess.size;
       if (size == null || size < 0) throw new Error('无法获取文件大小');
 
       // Audit P2: memory guard — beyond the cap the client cannot safely hold
-      // chunks + assembled copy; let the browser stream it instead.
+      // chunks + assembled copy; let the browser stream it instead. Skip the
+      // checksum fetch entirely: /sha256 streams the whole file server-side,
+      // which would stall the fallback for multi-GB entries.
       if (size > TURBO_MAX_BYTES) {
         setStage('文件超过 ' + fmtBytes(TURBO_MAX_BYTES) + '，已改用浏览器普通下载', '');
         pMeta.textContent = fmtBytes(size) + ' · 超级下载上限 ' + fmtBytes(TURBO_MAX_BYTES);
@@ -261,7 +256,20 @@
         }, 400);
         return;
       }
-      pMeta.textContent = fmtBytes(size) + ' · SHA-256 ' + (sess.expectedHash ? '已就绪' : '不可用（跳过核验）');
+
+      // 大小在限额内才请求服务端校验和
+      var hashP = fetch('/sha256/' + encodeURI(rel), { credentials: 'same-origin', signal: sess.abort.signal })
+        .then(function (r) { if (!r.ok) throw new Error('哈希接口失败'); return r.json(); })
+        .then(function (j) {
+          sess.size = j.size || sess.size;
+          return j.sha256;
+        })
+        .catch(function () { return null; }); // 哈希拿不到时仍可下载，只是跳过核验
+
+      return Promise.resolve(hashP).then(function (expectedHash) {
+        if (sess.aborted || S !== sess) return;
+        sess.expectedHash = expectedHash;
+        pMeta.textContent = fmtBytes(size) + ' · SHA-256 ' + (sess.expectedHash ? '已就绪' : '不可用（跳过核验）');
 
       var t0 = performance.now();
 
@@ -399,6 +407,7 @@
           setStage('④ SHA-256 完整性核验…', 'run');
           return hashBuffer(asm.buffer).then(finishWith);
         });
+      });
       });
     }).catch(function (err) {
       // Audit P2: clear THIS session's timer only — the global S may already
